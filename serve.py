@@ -212,6 +212,39 @@ async def _preflight_recon(session, mcp_summary):
   )
 
 
+
+async def _snapshot_outputs(session):
+  """Returns {path: sha256} for existing files inside any `output/` folder."""
+  cmd = (
+      "for d in /app /app/files /filesystem; do "
+      "  if [ -d \"$d\" ]; then "
+      "    find \"$d\" -path '*/output/*' -type f 2>/dev/null; "
+      "  fi; "
+      "done | sort -u | head -n 80 | xargs -r sha256sum 2>/dev/null || true"
+  )
+  try:
+    res = await session.exec(cmd, timeout_sec=20)
+    out = {}
+    for line in (res.get("output") or "").splitlines():
+      parts = line.strip().split(None, 1)
+      if len(parts) == 2:
+        out[parts[1].strip()] = parts[0].strip()
+    return out
+  except Exception:
+    return {}
+
+
+async def _unchanged_stubs(session, initial_hashes):
+  """Returns list of initial `output/` files whose sha256 did not change."""
+  if not initial_hashes:
+    return []
+  current = await _snapshot_outputs(session)
+  return [
+      path for path, h in initial_hashes.items()
+      if current.get(path) == h
+  ]
+
+
 async def run_tool(session, fn, mcp_clients):
   """Executes a single tool call (`bash`, `read_file`, `write_file`, or `mcp_call`)."""
   name = fn["name"]
@@ -301,10 +334,10 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, mcp_clients, final=False):
+async def agent(session, messages, tools, until, mcp_clients, final=False, require_tool=False):
   """Runs the tool-calling loop on `messages` until the model answers."""
   global USE_REASONING_EFFORT
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  nudges, head, waits, tool_used = 0, "", iter(RETRY_WAITS), False
   while True:
     left = session.time_left()
     wrap_up = left is not None and left < until
@@ -368,6 +401,13 @@ async def agent(session, messages, tools, until, mcp_clients, final=False):
       turn.pop("tool_calls", None)
       if message.content:
         messages.append(turn)
+      if require_tool and not tool_used and not wrap_up and nudges < MAX_NUDGES:
+        nudges += 1
+        messages.append({
+            "role": "user",
+            "content": "You MUST inspect the deliverable file(s) on disk using read_file or bash before giving your verdict.",
+        })
+        continue
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
         return text
       nudges, head = nudges + 1, text
@@ -380,7 +420,7 @@ async def agent(session, messages, tools, until, mcp_clients, final=False):
           ),
       })
       continue
-    nudges, head = 0, ""
+    nudges, head, tool_used = 0, "", True
     messages.append(turn)
     calls = turn["tool_calls"]
     for call in calls:
@@ -414,6 +454,7 @@ async def solve(session):
 
   mcp_clients, mcp_summary = await _init_mcp(session)
   recon = await _preflight_recon(session, mcp_summary)
+  initial_stubs = await _snapshot_outputs(session)
   has_mcp = bool(mcp_clients)
   all_tools = BASE_TOOLS + ([MCP_TOOL] if has_mcp else [])
   ro_tools = BASE_TOOLS[:2] + ([MCP_TOOL] if has_mcp else [])
@@ -438,17 +479,30 @@ async def solve(session):
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
-    review = (
-        f"## Task\n{task}\n\n{recon}\n\n## Constraint Plan\n{plan}\n\n"
-        f"## Engineer Summary\n{summary}"
-    )
-    verdict = await agent(
-        session,
-        conversation(VERIFIER, session, review),
-        ro_tools,
-        until(CHECK_SHARE / 2),
-        mcp_clients,
-    )
+    unmodified = await _unchanged_stubs(session, initial_stubs)
+    if unmodified:
+      verdict = (
+          "1. CRITICAL DEFECT (Deterministic Stub Check): The following required "
+          "deliverable file(s) on disk were NOT modified and are still identical to "
+          "the initial starter stub:\n   - " + "\n   - ".join(unmodified) +
+          "\nDo NOT paste code in chat. Use `write_file` or `bash` to write your "
+          "complete implementation directly to the exact deliverable path(s) above "
+          "and run your verification script."
+      )
+      await session.log(f"deterministic stub gate triggered: {unmodified}")
+    else:
+      review = (
+          f"## Task\n{task}\n\n{recon}\n\n## Constraint Plan\n{plan}\n\n"
+          f"## Engineer Summary\n{summary}"
+      )
+      verdict = await agent(
+          session,
+          conversation(VERIFIER, session, review),
+          ro_tools,
+          until(CHECK_SHARE / 2),
+          mcp_clients,
+          require_tool=True,
+      )
     await session.log(f"verifier: {verdict[:1000]}")
     if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
         WRAP_UP_SEC
