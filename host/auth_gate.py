@@ -47,11 +47,11 @@ async def handle(reader, writer):
   for line in lines[1:]:
     if ":" in line:
       k, v = line.split(":", 1)
-      headers[k.strip()] = v.strip()
-  clen = int(headers.get("Content-Length", "0") or "0")
+      headers[k.strip().lower()] = v.strip()
+  clen = int(headers.get("content-length", "0") or "0")
   body = await reader.readexactly(clen) if clen > 0 else b""
 
-  auth = headers.get("Authorization", "")
+  auth = headers.get("authorization", "")
   expected = f"Bearer {API_KEY}"
   if not path.startswith("/v1/") or not hmac.compare_digest(auth, expected):
     resp_body = b'{"error":"unauthorized"}'
