@@ -1,0 +1,476 @@
+# Copyright 2026 IC Neural Systems / Veritas-Eng Contributors
+# Licensed under the Apache License, Version 2.0
+"""Veritas-Eng: Constraint-Verified, MCP-Aware Engineering Agent Harness.
+
+Four-stage architecture for Physical-Engineering's Last Exam (PLE):
+0. Pre-flight Recon: Deterministic workspace inventory, Python solver probe,
+   and Streamable-HTTP MCP tool discovery via `taskbridge.MCPClient`.
+1. Constraint-First Planner: Extracts exact deliverable paths, hard constraints
+   (avoiding the 0.4 constraint-violation cap), governing codes, and units.
+2. Quantitative Solver & Self-Check Worker: Computes via Python scripts inside
+   the task container, verifies constraints/units in code, and writes outputs.
+3. Fresh-Context Adversarial Verifier: Independently checks every deliverable,
+   recomputes key numbers, and inspects MCP state before returning PASS or
+   actionable fix items (up to MAX_FIX_ROUNDS).
+"""
+
+import asyncio
+import json
+import os
+import re
+
+import openai
+import taskbridge
+
+MODEL = os.environ["MODEL_NAME"]
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+USE_REASONING_EFFORT = not MODEL.lower().startswith(("qwen", "gemma", "llama"))
+
+WRAP_UP_SEC = 240
+WRAP_UP = {
+    "role": "user",
+    "content": "Time is up for this step. Stop and reply with your answer.",
+}
+RESULT_CHARS = 16_000
+RETRY_WAITS = (5, 15, 30, 60, 120)
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window)|prompt is too long|maximum prompt length"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+CUT_KEEP = 1000
+MAX_NUDGES = 3
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16384"))
+CACHE_MARK = "claude" in MODEL.lower()
+
+PLAN_SHARE = 0.08
+CHECK_SHARE = 0.25
+MIN_STEP_SEC = 120
+MAX_FIX_ROUNDS = 2
+
+client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+
+PLANNER = """You are a senior principal engineer planning a physical-engineering task in an offline Linux container \
+(bash starts in {workdir}). Use the pre-flight workspace inventory and MCP tool catalog provided, and inspect only \
+the key input files needed with read_file/bash/mcp_call. Do NOT create or modify any files.
+
+Reply with a concise, actionable Engineering Execution Plan covering:
+1. Exact deliverable file path(s), required format/schema, and whether the final message text is graded.
+2. Every HARD CONSTRAINT and boundary limit (breaking any hard constraint caps the score at 0.4).
+3. Governing unit system (SI vs US Customary) and engineering codes/standards (e.g., ASCE 7, ACI 318, IBC, NEC, ASHRAE, IEEE).
+4. Step-by-step calculation/modeling method and the exact Python self-verification checks to run before finishing."""
+
+WORKER = """You are an expert physical-engineering solver working inside an offline Linux container (bash starts in \
+{workdir}). Follow the Engineering Execution Plan below, correcting it if direct file inspection reveals differences.
+
+Mandatory engineering discipline:
+- Compute ALL equations, unit conversions, geometry/clash checks, and code table lookups with Python scripts (run in \
+/tmp or {workdir}, never leaving stray temporary scripts inside deliverable output directories).
+- Write every deliverable to its EXACT required path and format (and inspect/validate it after writing).
+- If MCP tools are listed in the pre-flight inventory, use `mcp_call` when reading/updating project apps.
+- Before finishing, run a Python verification script confirming: (a) all required deliverable paths exist and are \
+non-empty, (b) zero hard-constraint violations, (c) unit consistency, and (d) all required sections/schemas are present.
+
+When finished, reply without calling a tool: summarize each deliverable path, the verified numerical results, and \
+any key engineering conclusions."""
+
+VERIFIER = """You are an independent engineering reviewer auditing deliverables in an offline Linux container (bash \
+starts in {workdir}). You receive the task, the constraint plan, and the engineer's summary. Do NOT create or modify \
+any file.
+
+Verify with your read-only tools (`bash`, `read_file`, and `mcp_call` if MCP servers exist):
+1. Every required deliverable file exists at its exact path, is non-empty, and matches the requested format/schema.
+2. Recompute key engineering numbers and check units (SI vs US Customary) and EVERY hard constraint.
+3. Confirm all parts of the prompt (and `final_message` requirements, if applicable) are answered completely.
+
+If everything is verified, reply with the single word PASS and nothing else. Otherwise reply with a concise numbered \
+list of specific defects to fix."""
+
+
+def tool(name, description, **params):
+  """Builds an OpenAI function-tool definition dictionary."""
+  return {
+      "type": "function",
+      "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+              "type": "object",
+              "properties": {k: {"type": v} for k, v in params.items()},
+              "required": list(params),
+          },
+      },
+  }
+
+
+BASE_TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command (120 s limit) and return its exit code and output.",
+        command="string",
+    ),
+    tool("read_file", "Read a text file.", path="string"),
+    tool(
+        "write_file",
+        "Create or overwrite a file; parent folders are created.",
+        path="string",
+        content="string",
+    ),
+]
+MCP_TOOL = tool(
+    "mcp_call",
+    "Call a tool on one of the task's live MCP servers.",
+    server="string",
+    tool="string",
+    arguments_json="string",
+)
+
+
+def clip(text):
+  """Truncates `text` in the middle if it exceeds `RESULT_CHARS` characters."""
+  if len(text) <= RESULT_CHARS:
+    return text
+  half = RESULT_CHARS // 2
+  return (
+      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
+      f" ...]\n{text[-half:]}"
+  )
+
+
+def marked(messages):
+  """Applies Claude prompt-cache breakpoints when running on Claude."""
+  if not CACHE_MARK:
+    return messages
+  out = list(messages)
+  for i in {0, len(out) - 1}:
+    m, content = out[i], out[i].get("content")
+    if isinstance(content, str) and content:
+      out[i] = {
+          **m,
+          "content": [{
+              "type": "text",
+              "text": content,
+              "cache_control": {"type": "ephemeral"},
+          }],
+      }
+    else:
+      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  return out
+
+
+async def _init_mcp(session):
+  """Initializes all task MCP servers and returns `(clients, summary_text)`."""
+  clients = {}
+  lines = []
+  for srv in session.mcp_servers:
+    name = str(srv.get("name") or "")
+    url = str(srv.get("url") or "")
+    if not name or not url:
+      continue
+    cli = taskbridge.MCPClient(session, url)
+    try:
+      await cli.initialize()
+      tools = await cli.list_tools()
+      clients[name] = cli
+      tool_desc = [
+          f"  - `{t['name']}`: {t['description'][:160]} | schema={json.dumps(t['inputSchema'])[:240]}"
+          for t in tools
+      ]
+      lines.append(f"MCP Server `{name}` ({url}): {len(tools)} tools\n" + "\n".join(tool_desc))
+      await session.log(f"mcp initialized: {name} ({len(tools)} tools)")
+    except Exception as exc:
+      lines.append(f"MCP Server `{name}` ({url}): init failed ({exc})")
+      await session.log(f"mcp init error ({name}): {exc}")
+  return clients, ("\n".join(lines) if lines else "None")
+
+
+async def _preflight_recon(session, mcp_summary):
+  """Runs a fast deterministic workspace + Python solver inventory."""
+  probe_cmd = (
+      "pwd; ls -la; "
+      "for d in /app/files /filesystem; do "
+      "  if [ -d \"$d\" ]; then echo \"=== $d ===\"; find \"$d\" -maxdepth 3 -not -path '*/.*' | head -n 80; fi; "
+      "done; "
+      "echo '=== WORKDIR TREE ==='; find . -maxdepth 3 -not -path '*/.*' | head -n 80; "
+      "echo '=== SOLVERS ==='; "
+      "python3 -c \"import importlib; mods=['numpy','scipy','sympy','pint','pandas','ezdxf','pypdf','openpyxl','matplotlib']; "
+      "print({m: importlib.util.find_spec(m) is not None for m in mods})\" 2>/dev/null || true"
+  )
+  try:
+    res = await session.exec(probe_cmd, timeout_sec=30)
+    ws_info = clip(res.get("output") or "")
+  except Exception as exc:
+    ws_info = f"recon failed: {exc}"
+  return (
+      f"## Pre-Flight Environment Inventory\n"
+      f"Workdir: `{session.workdir}`\n\n"
+      f"### Live MCP Servers\n{mcp_summary}\n\n"
+      f"### Filesystem & Installed Python Solvers\n```text\n{ws_info}\n```"
+  )
+
+
+async def run_tool(session, fn, mcp_clients):
+  """Executes a single tool call (`bash`, `read_file`, `write_file`, or `mcp_call`)."""
+  name = fn["name"]
+  try:
+    args = json.loads(fn["arguments"] or "{}")
+    if not isinstance(args, dict):
+      raise TypeError("not a JSON object")
+    fn["arguments"] = json.dumps(args, allow_nan=False)
+  except (TypeError, ValueError) as exc:
+    fn["arguments"] = "{}"
+    return (
+        f"error: the arguments are not a JSON object ({exc}); send the call"
+        " again"
+    )
+  try:
+    if name == "bash":
+      result = await session.exec(args["command"])
+      return clip(f"exit code {result['exit_code']}\n{result['output']}")
+    if name == "read_file":
+      return clip(
+          (await session.read_file(args["path"])).decode("utf-8", "replace")
+      )
+    if name == "write_file":
+      return (
+          f"wrote {await session.write_file(args['path'], args['content'])}"
+          f" bytes to {args['path']}"
+      )
+    if name == "mcp_call":
+      srv = args["server"]
+      if srv not in mcp_clients:
+        return f"error: unknown MCP server {srv!r}; available: {list(mcp_clients)}"
+      raw_args = args.get("arguments_json") or "{}"
+      parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+      if not isinstance(parsed_args, dict):
+        return "error: arguments_json must decode to a JSON object"
+      out = await mcp_clients[srv].call_tool(args["tool"], parsed_args)
+      return clip(json.dumps(out, ensure_ascii=False))
+    return f"error: there is no tool named {name}"
+  except (taskbridge.TaskError, taskbridge.MCPError, KeyError, ValueError) as exc:
+    return f"error: {type(exc).__name__}: {exc}"
+
+
+async def shorten(session, messages):
+  """Truncates the older half of long tool results to `CUT_KEEP` characters."""
+  long = [
+      n
+      for n, m in enumerate(messages)
+      if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP
+  ]
+  if not long:
+    return False
+  cut = long[: max(1, len(long) // 2)]
+  for n in cut:
+    messages[n]["content"] = (
+        messages[n]["content"][:CUT_KEEP]
+        + "\n[... cut to save context; run the tool again if needed]"
+    )
+  await session.log(f"context full: cut {len(cut)} old tool results")
+  return True
+
+
+async def recover(session, messages, exc, waits, until):
+  """Handles failed model calls (context overflow trim or exponential backoff)."""
+  status = getattr(exc, "status_code", None)
+  if status == 400 and CONTEXT_FULL.search(str(exc)):
+    return await shorten(session, messages)
+  wait = next(waits, None)
+  if wait is None or not (
+      status is None or status in (408, 409, 429) or status >= 500
+  ):
+    return False
+  left = session.time_left()
+  if left is not None and left > until:
+    wait = min(wait, left - until)
+  await session.log(
+      f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
+  )
+  await asyncio.sleep(wait)
+  return True
+
+
+def conversation(system, session, prompt):
+  """Creates the initial `[system, user]` message list for a role."""
+  return [
+      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {"role": "user", "content": prompt},
+  ]
+
+
+async def agent(session, messages, tools, until, mcp_clients, final=False):
+  """Runs the tool-calling loop on `messages` until the model answers."""
+  global USE_REASONING_EFFORT
+  nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  while True:
+    left = session.time_left()
+    wrap_up = left is not None and left < until
+    if wrap_up and messages[-1:] != [WRAP_UP]:
+      messages.append(dict(WRAP_UP))
+    if left is None:
+      timeout = None
+    elif wrap_up:
+      timeout = min(WRAP_UP_SEC, left)
+    else:
+      timeout = left - until
+
+    req_kwargs = {
+        "model": MODEL,
+        "messages": marked(messages),
+        "tools": tools,
+        "tool_choice": "none" if wrap_up else "auto",
+        "max_completion_tokens": MAX_OUTPUT_TOKENS,
+    }
+    if USE_REASONING_EFFORT:
+      req_kwargs["reasoning_effort"] = EFFORT
+
+    try:
+      reply = await asyncio.wait_for(
+          client.chat.completions.create(**req_kwargs),
+          timeout,
+      )
+    except asyncio.TimeoutError:
+      if wrap_up:
+        return head
+      continue
+    except openai.APIError as exc:
+      if (
+          USE_REASONING_EFFORT
+          and getattr(exc, "status_code", None) == 400
+          and "reasoning" in str(exc).lower()
+      ):
+        USE_REASONING_EFFORT = False
+        continue
+      if await recover(session, messages, exc, waits, until):
+        continue
+      raise
+    waits = iter(RETRY_WAITS)
+    if reply.usage:
+      details = getattr(reply.usage, "prompt_tokens_details", None)
+      await session.usage(
+          MODEL,
+          reply.usage.prompt_tokens,
+          reply.usage.completion_tokens,
+          getattr(details, "cached_tokens", 0) or 0,
+      )
+    message, cut = (
+        reply.choices[0].message,
+        reply.choices[0].finish_reason == "length",
+    )
+    text = head + (message.content or "")
+    if final and text:
+      session.final_message = text
+    turn = message.model_dump(exclude_none=True)
+    if wrap_up or not message.tool_calls:
+      turn.pop("tool_calls", None)
+      if message.content:
+        messages.append(turn)
+      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
+        return text
+      nudges, head = nudges + 1, text
+      messages.append({
+          "role": "user",
+          "content": (
+              "Your reply was cut off; continue where it stopped."
+              if cut
+              else "Continue, and finish with your answer."
+          ),
+      })
+      continue
+    nudges, head = 0, ""
+    messages.append(turn)
+    calls = turn["tool_calls"]
+    for call in calls:
+      await session.log(
+          f"{call['function']['name']} {call['function']['arguments'][:200]}"
+      )
+    results = await asyncio.gather(
+        *(run_tool(session, call["function"], mcp_clients) for call in calls)
+    )
+    for call, content in zip(calls, results):
+      messages.append(
+          {"role": "tool", "tool_call_id": call["id"], "content": content}
+      )
+    if left is not None:
+      messages[-1]["content"] += (
+          f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
+          " step]"
+      )
+
+
+async def solve(session):
+  """Executes the 4-stage Veritas-Eng loop (Recon -> Plan -> Solve+Check -> Verify)."""
+  total = session.time_left()
+
+  def until(share):
+    return 0 if total is None else total * share
+
+  def time_for(wrap_up):
+    left = session.time_left()
+    return left is None or left - wrap_up >= MIN_STEP_SEC
+
+  mcp_clients, mcp_summary = await _init_mcp(session)
+  recon = await _preflight_recon(session, mcp_summary)
+  has_mcp = bool(mcp_clients)
+  all_tools = BASE_TOOLS + ([MCP_TOOL] if has_mcp else [])
+  ro_tools = BASE_TOOLS[:2] + ([MCP_TOOL] if has_mcp else [])
+
+  task = session.instruction
+  plan_prompt = f"{task}\n\n{recon}"
+  plan = await agent(
+      session,
+      conversation(PLANNER, session, plan_prompt),
+      ro_tools,
+      until(1 - PLAN_SHARE),
+      mcp_clients,
+  )
+  await session.log(f"plan: {plan[:1000]}")
+
+  work_prompt = f"{task}\n\n{recon}\n\n## Engineering Execution Plan\n{plan}"
+  work = conversation(WORKER, session, work_prompt)
+  summary = await agent(
+      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True
+  )
+
+  for _ in range(MAX_FIX_ROUNDS):
+    if not time_for(until(CHECK_SHARE / 2)):
+      break
+    review = (
+        f"## Task\n{task}\n\n{recon}\n\n## Constraint Plan\n{plan}\n\n"
+        f"## Engineer Summary\n{summary}"
+    )
+    verdict = await agent(
+        session,
+        conversation(VERIFIER, session, review),
+        ro_tools,
+        until(CHECK_SHARE / 2),
+        mcp_clients,
+    )
+    await session.log(f"verifier: {verdict[:1000]}")
+    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
+        WRAP_UP_SEC
+    ):
+      break
+    work.append({
+        "role": "user",
+        "content": (
+            "An independent reviewer checked your deliverables and found these"
+            f" defects:\n{verdict}\n\nFix every item, re-run your verification"
+            " script, and reply with your updated summary."
+        ),
+    })
+    summary = (
+        await agent(
+            session, work, all_tools, WRAP_UP_SEC, mcp_clients, final=True
+        )
+        or summary
+    )
+
+  return summary or session.final_message
+
+
+if __name__ == "__main__":
+  taskbridge.run(solve)
