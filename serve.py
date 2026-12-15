@@ -71,6 +71,7 @@ Mandatory engineering discipline:
 - Compute ALL equations, unit conversions, geometry/clash checks, and code table lookups with Python scripts (run in \
 /tmp or {workdir}, never leaving stray temporary scripts inside deliverable output directories).
 - Write every deliverable to its EXACT required path and format (and inspect/validate it after writing).
+- NEVER write plain text or echo into binary/CAD files (.xlsx, .dxf, .ifc, .pdf, .zip). Always generate them via Python (loading templates/*.xlsx with openpyxl if present, ezdxf, ifcopenshell, zipfile).
 - If MCP tools are listed in the pre-flight inventory, use `mcp_call` when reading/updating project apps.
 - Before finishing, run a Python verification script confirming: (a) all required deliverable paths exist and are \
 non-empty, (b) zero hard-constraint violations, (c) unit consistency, and (d) all required sections/schemas are present.
@@ -270,17 +271,38 @@ async def _unchanged_stubs(session, initial_hashes):
   if "submission.zip" in session.instruction and not any(k.endswith("/submission.zip") for k in current):
     issues.append("output/submission.zip (REQUIRED ZIP archive missing inside output/ directory)")
   dummy_check = (
-      "for f in $(find /app /app/files /filesystem -path '*/output/*' -type f ! -name '.keep' ! -name '.gitkeep' 2>/dev/null | head -n 40); do "
-      "  sz=$(wc -c < \"$f\" 2>/dev/null || echo 0); "
-      "  if [ \"$sz\" -lt 80 ]; then echo \"TINY:$f:$sz\"; fi; "
-      "  if grep -qiE 'this is a sample|this is the content of|placeholder|dummy' \"$f\" 2>/dev/null; then echo \"DUMMY:$f\"; fi; "
-      "done"
+      "python3 - << 'PY'\n"
+      "import glob, os, re, zipfile\n"
+      "files = sorted(set(p for r in ('/app','/app/files','/filesystem') if os.path.isdir(r) for p in glob.glob(r+'/**/output/*', recursive=True) if os.path.isfile(p) and os.path.basename(p) not in ('.keep','.gitkeep')))[:40]\n"
+      "for f in files:\n"
+      "    sz = os.path.getsize(f)\n"
+      "    if sz < 80: print(f'TINY:{f}:{sz}')\n"
+      "    ext = os.path.splitext(f)[1].lower()\n"
+      "    if ext in ('.txt','.md','.py','.json','.csv','.yaml','.yml','.dxf','.ifc'):\n"
+      "        txt = open(f, 'rb').read(4096).decode('utf-8', 'ignore')\n"
+      "        if re.search(r'this is a sample|this is the content of|placeholder|dummy', txt, re.I):\n"
+      "            print(f'DUMMY:{f}')\n"
+      "        if ext == '.dxf' and 'SECTION' not in txt: print(f'BADFMT:{f}:not_dxf')\n"
+      "        if ext == '.ifc' and 'ISO-10303-21' not in txt: print(f'BADFMT:{f}:not_ifc')\n"
+      "    elif ext == '.xlsx':\n"
+      "        try:\n"
+      "            import openpyxl\n"
+      "            openpyxl.load_workbook(f, read_only=True).close()\n"
+      "        except Exception as e: print(f'BADFMT:{f}:{e}')\n"
+      "    elif ext == '.zip':\n"
+      "        try:\n"
+      "            with zipfile.ZipFile(f) as z:\n"
+      "                if not z.namelist(): print(f'BADFMT:{f}:empty_zip')\n"
+      "                for zi in z.infolist():\n"
+      "                    if not zi.is_dir() and zi.file_size < 80: print(f'ZIPTINY:{f}:{zi.filename}:{zi.file_size}')\n"
+      "        except Exception as e: print(f'BADFMT:{f}:{e}')\n"
+      "PY"
   )
-  dres = await session.exec(dummy_check, timeout_sec=15)
+  dres = await session.exec(dummy_check, timeout_sec=20)
   for line in (dres.get("output") or "").splitlines():
     line = line.strip()
-    if line.startswith(("TINY:", "DUMMY:")):
-      issues.append(f"Placeholder/dummy output rejected ({line}) — produce real engineering deliverables matching templates/ and computed results.")
+    if line.startswith(("TINY:", "DUMMY:", "BADFMT:", "ZIPTINY:")):
+      issues.append(f"Invalid/placeholder output rejected ({line}) — generate real engineering deliverables using Python (openpyxl/ezdxf/ifcopenshell) matching templates/.")
   return issues
 
 
