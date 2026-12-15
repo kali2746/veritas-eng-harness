@@ -214,11 +214,11 @@ async def _preflight_recon(session, mcp_summary):
 
 
 async def _snapshot_outputs(session):
-  """Returns {path: sha256} for existing files inside any `output/` folder."""
+  """Returns {path: sha256} for existing non-keep files inside any `output/` folder."""
   cmd = (
       "for d in /app /app/files /filesystem; do "
       "  if [ -d \"$d\" ]; then "
-      "    find \"$d\" -path '*/output/*' -type f 2>/dev/null; "
+      "    find \"$d\" -path '*/output/*' -type f ! -name '.keep' ! -name '.gitkeep' 2>/dev/null; "
       "  fi; "
       "done | sort -u | head -n 80 | xargs -r sha256sum 2>/dev/null || true"
   )
@@ -235,14 +235,19 @@ async def _snapshot_outputs(session):
 
 
 async def _unchanged_stubs(session, initial_hashes):
-  """Returns list of initial `output/` files whose sha256 did not change."""
-  if not initial_hashes:
-    return []
+  """Returns list of unchanged `output/` stubs or missing `output/` deliverables."""
   current = await _snapshot_outputs(session)
-  return [
-      path for path, h in initial_hashes.items()
-      if current.get(path) == h
-  ]
+  if initial_hashes:
+    return [path for path, h in initial_hashes.items() if current.get(path) == h]
+  if not current:
+    res = await session.exec(
+        "for d in /app /app/files /filesystem; do [ -d \"$d\" ] && find \"$d\" -type d -name output 2>/dev/null; done | sort -u",
+        timeout_sec=15,
+    )
+    out_dirs = [x.strip() for x in (res.get("output") or "").splitlines() if x.strip()]
+    if out_dirs:
+      return [f"{d}/<missing deliverables>" for d in out_dirs]
+  return []
 
 
 
@@ -490,7 +495,7 @@ async def solve(session):
   work_prompt = f"{task}\n\n{recon}\n\n## Engineering Execution Plan\n{plan}"
   work = conversation(WORKER, session, work_prompt)
   summary = await agent(
-      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True, max_turns=22
+      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True, max_turns=32
   )
 
   for _ in range(MAX_FIX_ROUNDS):
