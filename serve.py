@@ -50,7 +50,7 @@ CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = 0.08
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+MAX_FIX_ROUNDS = 3
 
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
@@ -68,9 +68,10 @@ WORKER = """You are an expert physical-engineering solver working inside an offl
 {workdir}). Follow the Engineering Execution Plan below, correcting it if direct file inspection reveals differences.
 
 Mandatory engineering discipline:
+- FIRST read `task.md` completely and inspect `project/` and `library/` input files BEFORE writing any deliverable. NEVER guess or copy `templates/*` unmodified, and NEVER write placeholder/dummy text.
 - Compute ALL equations, unit conversions, geometry/clash checks, and code table lookups with Python scripts (run in \
 /tmp or {workdir}, never leaving stray temporary scripts inside deliverable output directories).
-- Write every deliverable to its EXACT required path and format (and inspect/validate it after writing).
+- Write every deliverable to its EXACT required path under the project's `output/` directory (e.g. `/filesystem/<task_folder>/output/`, NOT `/filesystem/output/`) and validate it after writing.
 - NEVER write plain text or echo into binary/CAD files (.xlsx, .dxf, .ifc, .pdf, .zip). Always generate them via Python (loading templates/*.xlsx with openpyxl if present, ezdxf, ifcopenshell, zipfile).
 - If MCP tools are listed in the pre-flight inventory, use `mcp_call` when reading/updating project apps.
 - Before finishing, run a Python verification script confirming: (a) all required deliverable paths exist and are \
@@ -260,16 +261,18 @@ async def _unchanged_stubs(session, initial_hashes):
   issues = []
   if initial_hashes:
     issues.extend(path for path, h in initial_hashes.items() if current.get(path) == h)
-  if not current:
-    res = await session.exec(
-        "for d in /app /app/files /filesystem; do [ -d \"$d\" ] && find \"$d\" -type d -name output 2>/dev/null; done | sort -u",
-        timeout_sec=15,
-    )
-    out_dirs = [x.strip() for x in (res.get("output") or "").splitlines() if x.strip()]
-    if out_dirs:
-      issues.extend(f"{d}/<missing deliverables>" for d in out_dirs)
-  if "submission.zip" in session.instruction and not any(k.endswith("/submission.zip") for k in current):
-    issues.append("output/submission.zip (REQUIRED ZIP archive missing inside output/ directory)")
+  res = await session.exec(
+      "for d in /app /app/files /filesystem; do [ -d \"$d\" ] && find \"$d\" -type d -name output 2>/dev/null; done | sort -u",
+      timeout_sec=15,
+  )
+  out_dirs = [x.strip() for x in (res.get("output") or "").splitlines() if x.strip()]
+  task_out_dirs = [d for d in out_dirs if d not in ("/app/output", "/app/files/output", "/filesystem/output")] or out_dirs
+  if not current and task_out_dirs:
+    issues.extend(f"{d}/<missing deliverables>" for d in task_out_dirs)
+  if "submission.zip" in session.instruction:
+    expected_zips = [f"{d}/submission.zip" for d in task_out_dirs] if task_out_dirs else ["output/submission.zip"]
+    if not any(k in expected_zips for k in current):
+      issues.append(f"{expected_zips[0]} (REQUIRED ZIP archive missing at exact task output/ directory)")
   dummy_check = (
       "python3 - << 'PY'\n"
       "import glob, io, os, re, zipfile\n"
