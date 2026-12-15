@@ -86,7 +86,7 @@ Verify with your read-only tools (`bash`, `read_file`, and `mcp_call` if MCP ser
 2. Recompute key engineering numbers and check units (SI vs US Customary) and EVERY hard constraint.
 3. Confirm all parts of the prompt (and `final_message` requirements, if applicable) are answered completely.
 
-If everything is verified, reply with the single word PASS and nothing else. Otherwise reply with a concise numbered \
+REJECT any placeholder/dummy files (e.g., deliverable1.txt, sample text, or unpopulated templates). If everything is verified with real computed engineering data, reply with the single word PASS and nothing else. Otherwise reply with a concise numbered \
 list of specific defects to fix."""
 
 
@@ -206,7 +206,8 @@ async def _preflight_recon(session, mcp_summary):
       "for d in /app/files /filesystem; do "
       "  if [ -d \"$d\" ]; then echo \"=== $d ===\"; find \"$d\" -maxdepth 3 -not -path '*/.*' | head -n 80; fi; "
       "done; "
-      "echo '=== WORKDIR TREE ==='; find . -maxdepth 3 -not -path '*/.*' | head -n 80; "
+      "echo '=== WORKDIR TREE ==='; find . -maxdepth 4 -not -path '*/.*' | head -n 120; "
+      "echo '=== TEMPLATES ==='; find . -path '*/templates/*' -type f 2>/dev/null | head -n 40; "
       "echo '=== SOLVERS ==='; "
       "python3 -c \"import importlib; mods=['numpy','scipy','sympy','pint','pandas','ezdxf','pypdf','openpyxl','matplotlib']; "
       "print({m: importlib.util.find_spec(m) is not None for m in mods})\" 2>/dev/null || true"
@@ -265,6 +266,18 @@ async def _unchanged_stubs(session, initial_hashes):
       issues.extend(f"{d}/<missing deliverables>" for d in out_dirs)
   if "submission.zip" in session.instruction and not any(k.endswith("/submission.zip") for k in current):
     issues.append("output/submission.zip (REQUIRED ZIP archive missing inside output/ directory)")
+  dummy_check = (
+      "for f in $(find /app /app/files /filesystem -path '*/output/*' -type f ! -name '.keep' ! -name '.gitkeep' 2>/dev/null | head -n 40); do "
+      "  sz=$(wc -c < \"$f\" 2>/dev/null || echo 0); "
+      "  if [ \"$sz\" -lt 80 ]; then echo \"TINY:$f:$sz\"; fi; "
+      "  if grep -qiE 'this is a sample|this is the content of|placeholder|dummy' \"$f\" 2>/dev/null; then echo \"DUMMY:$f\"; fi; "
+      "done"
+  )
+  dres = await session.exec(dummy_check, timeout_sec=15)
+  for line in (dres.get("output") or "").splitlines():
+    line = line.strip()
+    if line.startswith(("TINY:", "DUMMY:")):
+      issues.append(f"Placeholder/dummy output rejected ({line}) — produce real engineering deliverables matching templates/ and computed results.")
   return issues
 
 
