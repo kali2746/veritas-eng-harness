@@ -359,10 +359,16 @@ async def run_tool(session, fn, mcp_clients):
       result = await session.exec(args["command"])
       return clip(f"exit code {result['exit_code']}\n{result['output']}")
     if name == "read_file":
+      ext = os.path.splitext(args["path"])[1].lower()
+      if ext in (".xlsx", ".xls", ".zip", ".pdf", ".docx", ".png", ".jpg", ".jpeg"):
+        return f"error: {ext} is binary — do NOT use read_file. Use bash with python3 (openpyxl/zipfile/pypdf) to inspect it."
       return clip(
           (await session.read_file(args["path"])).decode("utf-8", "replace")
       )
     if name == "write_file":
+      ext = os.path.splitext(args["path"])[1].lower()
+      if ext in (".zip", ".xlsx", ".xls", ".pdf", ".docx", ".png", ".jpg", ".jpeg"):
+        return f"error: write_file cannot create binary {ext} files. Write a Python script (/tmp/build.py) using openpyxl/zipfile and run it with bash."
       return (
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
