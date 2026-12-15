@@ -1,5 +1,5 @@
 name: veritas-eng-harness
-model_api: openai-compatible/llama3.1:8b
+model_api: openai-compatible/qwen2.5-coder:14b
 model_base_url: https://llm.example.org/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv

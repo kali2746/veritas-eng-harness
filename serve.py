@@ -187,6 +187,18 @@ async def _init_mcp(session):
   return clients, ("\n".join(lines) if lines else "None")
 
 
+def _expected_deliverables(task_text, workdir):
+  """Extracts explicit deliverable paths (like output/submission.zip) from prompt."""
+  hits = re.findall(r"(?:/app/files|/filesystem|output)/[^\s\)\]"'`,;]+", task_text)
+  seen, out = set(), []
+  for h in hits:
+    h = h.rstrip(".,:")
+    if h not in seen:
+      seen.add(h)
+      out.append(h)
+  return out[:12]
+
+
 async def _preflight_recon(session, mcp_summary):
   """Runs a fast deterministic workspace + Python solver inventory."""
   probe_cmd = (
@@ -204,8 +216,11 @@ async def _preflight_recon(session, mcp_summary):
     ws_info = clip(res.get("output") or "")
   except Exception as exc:
     ws_info = f"recon failed: {exc}"
+  targets = _expected_deliverables(session.instruction, session.workdir)
+  target_block = ("\n".join(f"- `{t}`" for t in targets) if targets else "(check task prompt for exact paths)")
   return (
       f"## Pre-Flight Environment Inventory\n"
+      f"### Mandatory Deliverable Targets Detected\n{target_block}\n\n"
       f"Workdir: `{session.workdir}`\n\n"
       f"### Live MCP Servers\n{mcp_summary}\n\n"
       f"### Filesystem & Installed Python Solvers\n```text\n{ws_info}\n```"
@@ -237,8 +252,9 @@ async def _snapshot_outputs(session):
 async def _unchanged_stubs(session, initial_hashes):
   """Returns list of unchanged `output/` stubs or missing `output/` deliverables."""
   current = await _snapshot_outputs(session)
+  issues = []
   if initial_hashes:
-    return [path for path, h in initial_hashes.items() if current.get(path) == h]
+    issues.extend(path for path, h in initial_hashes.items() if current.get(path) == h)
   if not current:
     res = await session.exec(
         "for d in /app /app/files /filesystem; do [ -d \"$d\" ] && find \"$d\" -type d -name output 2>/dev/null; done | sort -u",
@@ -246,8 +262,10 @@ async def _unchanged_stubs(session, initial_hashes):
     )
     out_dirs = [x.strip() for x in (res.get("output") or "").splitlines() if x.strip()]
     if out_dirs:
-      return [f"{d}/<missing deliverables>" for d in out_dirs]
-  return []
+      issues.extend(f"{d}/<missing deliverables>" for d in out_dirs)
+  if "submission.zip" in session.instruction and not any(k.endswith("/submission.zip") for k in current):
+    issues.append("output/submission.zip (REQUIRED ZIP archive missing inside output/ directory)")
+  return issues
 
 
 
