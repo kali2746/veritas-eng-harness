@@ -245,6 +245,21 @@ async def _unchanged_stubs(session, initial_hashes):
   ]
 
 
+
+async def _run_py_deliverables(session, initial_hashes):
+  """Runs any modified `.py` file under `output/` to catch runtime/syntax errors."""
+  if not initial_hashes:
+    return []
+  current = await _snapshot_outputs(session)
+  errors = []
+  for path, h in current.items():
+    if path.endswith(".py") and initial_hashes.get(path) != h:
+      res = await session.exec(f"python3 {path!r}", timeout_sec=45)
+      if res.get("exit_code", 0) != 0:
+        errors.append(f"{path} exited {res['exit_code']}:\n{(res.get('output') or '')[-1500:]}")
+  return errors
+
+
 async def run_tool(session, fn, mcp_clients):
   """Executes a single tool call (`bash`, `read_file`, `write_file`, or `mcp_call`)."""
   name = fn["name"]
@@ -334,13 +349,14 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, mcp_clients, final=False, require_tool=False):
+async def agent(session, messages, tools, until, mcp_clients, final=False, require_tool=False, max_turns=24):
   """Runs the tool-calling loop on `messages` until the model answers."""
   global USE_REASONING_EFFORT
-  nudges, head, waits, tool_used = 0, "", iter(RETRY_WAITS), False
+  nudges, head, waits, tool_used, turn_idx = 0, "", iter(RETRY_WAITS), False, 0
   while True:
     left = session.time_left()
-    wrap_up = left is not None and left < until
+    turn_idx += 1
+    wrap_up = (left is not None and left < until) or (turn_idx >= max_turns)
     if wrap_up and messages[-1:] != [WRAP_UP]:
       messages.append(dict(WRAP_UP))
     if left is None:
@@ -467,19 +483,21 @@ async def solve(session):
       ro_tools,
       until(1 - PLAN_SHARE),
       mcp_clients,
+      max_turns=8,
   )
   await session.log(f"plan: {plan[:1000]}")
 
   work_prompt = f"{task}\n\n{recon}\n\n## Engineering Execution Plan\n{plan}"
   work = conversation(WORKER, session, work_prompt)
   summary = await agent(
-      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True
+      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True, max_turns=22
   )
 
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
     unmodified = await _unchanged_stubs(session, initial_stubs)
+    py_errs = [] if unmodified else await _run_py_deliverables(session, initial_stubs)
     if unmodified:
       verdict = (
           "1. CRITICAL DEFECT (Deterministic Stub Check): The following required "
@@ -490,6 +508,14 @@ async def solve(session):
           "and run your verification script."
       )
       await session.log(f"deterministic stub gate triggered: {unmodified}")
+    elif py_errs:
+      verdict = (
+          "1. CRITICAL DEFECT (Runtime Execution Check): Running your deliverable "
+          "Python script failed:\n" + "\n".join(py_errs) +
+          "\nFix the script directly on disk using `write_file` or `bash` and "
+          "re-run it until exit code is 0."
+      )
+      await session.log(f"deterministic py exec check failed: {py_errs[0][:300]}")
     else:
       review = (
           f"## Task\n{task}\n\n{recon}\n\n## Constraint Plan\n{plan}\n\n"
@@ -502,6 +528,7 @@ async def solve(session):
           until(CHECK_SHARE / 2),
           mcp_clients,
           require_tool=True,
+          max_turns=8,
       )
     await session.log(f"verifier: {verdict[:1000]}")
     if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
@@ -518,7 +545,7 @@ async def solve(session):
     })
     summary = (
         await agent(
-            session, work, all_tools, WRAP_UP_SEC, mcp_clients, final=True
+            session, work, all_tools, WRAP_UP_SEC, mcp_clients, final=True, max_turns=10
         )
         or summary
     )
