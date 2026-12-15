@@ -364,6 +364,40 @@ async def recover(session, messages, exc, waits, until):
   return True
 
 
+
+VALID_TOOL_NAMES = {"bash", "read_file", "write_file", "mcp_call"}
+
+
+def _extract_text_tool_calls(text, allowed_names):
+  """Recovers JSON tool calls emitted inside markdown/plain text by open models."""
+  if not text:
+    return []
+  decoder = json.JSONDecoder()
+  recovered = []
+  idx = 0
+  n = len(text)
+  while idx < n:
+    pos = text.find("{", idx)
+    if pos == -1:
+      break
+    try:
+      obj, end = decoder.raw_decode(text, pos)
+      idx = end
+      if isinstance(obj, dict):
+        name = obj.get("name")
+        args = obj.get("arguments") if "arguments" in obj else obj.get("parameters")
+        if name in allowed_names and isinstance(args, (dict, str)):
+          arg_str = args if isinstance(args, str) else json.dumps(args, allow_nan=False)
+          recovered.append({
+              "id": f"rec_{len(recovered)+1}",
+              "type": "function",
+              "function": {"name": name, "arguments": arg_str},
+          })
+    except ValueError:
+      idx = pos + 1
+  return recovered
+
+
 def conversation(system, session, prompt):
   """Creates the initial `[system, user]` message list for a role."""
   return [
@@ -436,7 +470,13 @@ async def agent(session, messages, tools, until, mcp_clients, final=False, requi
     if final and text:
       session.final_message = text
     turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
+    if not wrap_up and not message.tool_calls and message.content:
+      allowed = {t["function"]["name"] for t in tools}
+      rec = _extract_text_tool_calls(message.content, allowed)
+      if rec:
+        turn["tool_calls"] = rec
+        await session.log(f"recovered {len(rec)} text-embedded tool call(s)")
+    if wrap_up or not turn.get("tool_calls"):
       turn.pop("tool_calls", None)
       if message.content:
         messages.append(turn)
