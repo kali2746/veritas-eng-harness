@@ -189,7 +189,7 @@ async def _init_mcp(session):
 
 def _expected_deliverables(task_text, workdir):
   """Extracts explicit deliverable paths (like output/submission.zip) from prompt."""
-  hits = re.findall(r"(?:/app/files|/filesystem|output)/[^\s\)\]"'`,;]+", task_text)
+  hits = re.findall(r"""(?:/app/files|/filesystem|output)/[^\s\)\]"'`,;]+""", task_text)
   seen, out = set(), []
   for h in hits:
     h = h.rstrip(".,:")
