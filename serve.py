@@ -28,6 +28,7 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
     "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 )
 USE_REASONING_EFFORT = not MODEL.lower().startswith(("qwen", "gemma", "llama"))
+USE_TOOL_REQUIRED = True
 
 WRAP_UP_SEC = 240
 WRAP_UP = {
@@ -208,6 +209,8 @@ async def _preflight_recon(session, mcp_summary):
       "done; "
       "echo '=== WORKDIR TREE ==='; find . -maxdepth 4 -not -path '*/.*' | head -n 120; "
       "echo '=== TEMPLATES ==='; find . -path '*/templates/*' -type f 2>/dev/null | head -n 40; "
+      "python3 -c \"import glob,openpyxl; "
+      "[print(f, openpyxl.load_workbook(f, read_only=True).sheetnames) for f in sorted(glob.glob('**/templates/*.xlsx', recursive=True))[:10]]\" 2>/dev/null || true; "
       "echo '=== SOLVERS ==='; "
       "python3 -c \"import importlib; mods=['numpy','scipy','sympy','pint','pandas','ezdxf','pypdf','openpyxl','matplotlib']; "
       "print({m: importlib.util.find_spec(m) is not None for m in mods})\" 2>/dev/null || true"
@@ -419,9 +422,9 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, mcp_clients, final=False, require_tool=False, max_turns=24):
+async def agent(session, messages, tools, until, mcp_clients, final=False, require_tool=False, max_turns=24, nudge_msg="You MUST inspect the deliverable file(s) on disk using read_file or bash before giving your verdict."):
   """Runs the tool-calling loop on `messages` until the model answers."""
-  global USE_REASONING_EFFORT
+  global USE_REASONING_EFFORT, USE_TOOL_REQUIRED
   nudges, head, waits, tool_used, turn_idx = 0, "", iter(RETRY_WAITS), False, 0
   while True:
     left = session.time_left()
@@ -440,7 +443,7 @@ async def agent(session, messages, tools, until, mcp_clients, final=False, requi
         "model": MODEL,
         "messages": marked(messages),
         "tools": tools,
-        "tool_choice": "none" if wrap_up else "auto",
+        "tool_choice": "none" if wrap_up else ("required" if (require_tool and not tool_used and USE_TOOL_REQUIRED) else "auto"),
         "max_completion_tokens": MAX_OUTPUT_TOKENS,
     }
     if USE_REASONING_EFFORT:
@@ -462,6 +465,9 @@ async def agent(session, messages, tools, until, mcp_clients, final=False, requi
           and "reasoning" in str(exc).lower()
       ):
         USE_REASONING_EFFORT = False
+        continue
+      if USE_TOOL_REQUIRED and getattr(exc, "status_code", None) == 400 and "tool_choice" in str(exc).lower():
+        USE_TOOL_REQUIRED = False
         continue
       if await recover(session, messages, exc, waits, until):
         continue
@@ -497,7 +503,7 @@ async def agent(session, messages, tools, until, mcp_clients, final=False, requi
         nudges += 1
         messages.append({
             "role": "user",
-            "content": "You MUST inspect the deliverable file(s) on disk using read_file or bash before giving your verdict.",
+            "content": nudge_msg,
         })
         continue
       if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
@@ -565,8 +571,9 @@ async def solve(session):
 
   work_prompt = f"{task}\n\n{recon}\n\n## Engineering Execution Plan\n{plan}"
   work = conversation(WORKER, session, work_prompt)
+  worker_nudge = "CRITICAL: Do NOT paste code or scripts in chat. You MUST call write_file or bash right now to inspect inputs/templates and write the real deliverables to disk."
   summary = await agent(
-      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True, max_turns=32
+      session, work, all_tools, until(CHECK_SHARE), mcp_clients, final=True, require_tool=True, max_turns=32, nudge_msg=worker_nudge
   )
 
   for _ in range(MAX_FIX_ROUNDS):
@@ -621,7 +628,7 @@ async def solve(session):
     })
     summary = (
         await agent(
-            session, work, all_tools, WRAP_UP_SEC, mcp_clients, final=True, max_turns=10
+            session, work, all_tools, WRAP_UP_SEC, mcp_clients, final=True, require_tool=True, max_turns=12, nudge_msg=worker_nudge
         )
         or summary
     )
