@@ -315,6 +315,20 @@ async def _unchanged_stubs(session, initial_hashes):
       "        except Exception as e: print(f'BADFMT:{f}:{e}')\n"
       "    else:\n"
       "        check_bytes(f, ext, open(f, 'rb').read(1048576))\n"
+      "tpls = sorted(set(p for r in ('/app','/app/files','/filesystem') if os.path.isdir(r) for p in glob.glob(r+'/**/templates/*_TEMPLATE.*', recursive=True) if os.path.isfile(p)))\n"
+      "if tpls and out_files:\n"
+      "    present = {os.path.basename(f) for f in out_files}\n"
+      "    for f in out_files:\n"
+      "        if f.endswith('.zip'):\n"
+      "            try:\n"
+      "                with zipfile.ZipFile(f) as z:\n"
+      "                    for n in z.namelist():\n"
+      "                        if not n.endswith('/'): present.add(os.path.basename(n))\n"
+      "            except Exception: pass\n"
+      "    for t in tpls:\n"
+      "        req = os.path.basename(t).replace('_TEMPLATE', '')\n"
+      "        if req not in present:\n"
+      "            print(f'BADFMT:missing_template_deliverable:{req}')\n"
       "PY"
   )
   dres = await session.exec(dummy_check, timeout_sec=20)
@@ -327,9 +341,7 @@ async def _unchanged_stubs(session, initial_hashes):
 
 
 async def _run_py_deliverables(session, initial_hashes):
-  """Runs any modified `.py` file under `output/` to catch runtime/syntax errors."""
-  if not initial_hashes:
-    return []
+  """Runs any new or modified `.py` file under `output/` to catch runtime/syntax errors."""
   current = await _snapshot_outputs(session)
   errors = []
   for path, h in current.items():
