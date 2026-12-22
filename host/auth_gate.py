@@ -7,6 +7,7 @@ rewriting the `Host` header so Ollama accepts container traffic.
 
 import asyncio
 import hmac
+import json
 import os
 import urllib.error
 import urllib.request
@@ -63,6 +64,15 @@ async def handle(reader, writer):
     await writer.drain()
     writer.close()
     return
+
+  if body:
+    try:
+      payload = json.loads(body)
+      if isinstance(payload, dict) and payload.get("model") == "gemini-4-hydrogen":
+        payload["model"] = os.environ.get("LOCAL_FALLBACK_MODEL", "qwen2.5-coder:14b")
+        body = json.dumps(payload).encode("utf-8")
+    except Exception:
+      pass
 
   status, resp_hdrs, resp_body = await asyncio.to_thread(
       _forward, method, path, headers, body
