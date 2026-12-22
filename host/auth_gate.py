@@ -70,6 +70,8 @@ async def handle(reader, writer):
       payload = json.loads(body)
       if isinstance(payload, dict) and payload.get("model") == "gemini-4-hydrogen":
         payload["model"] = os.environ.get("LOCAL_FALLBACK_MODEL", "qwen2.5-coder:14b")
+        payload.pop("thinking", None)
+        payload.pop("reasoning_effort", None)
         body = json.dumps(payload).encode("utf-8")
     except Exception:
       pass
