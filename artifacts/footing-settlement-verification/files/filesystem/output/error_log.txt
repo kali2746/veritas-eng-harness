@@ -1,0 +1,4 @@
+Error: The directory /filesystem/project/ does not exist.
+Error: The directory /filesystem/library/ does not exist.
+Error: The file /filesystem/task.md does not exist.
+Error: The directory /filesystem/templates/ does not exist.

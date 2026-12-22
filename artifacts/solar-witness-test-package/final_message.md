@@ -1,0 +1,3 @@
+It appears that both the `task.md` file and the `project/` and `library/` directories do not exist in the specified paths. Given this information, I will need to wait for the necessary files to be made available in the container. 
+
+Please ensure that the `task.md` file and the `project/` and `library/` directories are placed in the correct locations within the filesystem. Once they are available, I will be able to proceed with the required tasks and deliverables.

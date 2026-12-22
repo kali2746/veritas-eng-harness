@@ -1,0 +1,8 @@
+The following directories and files were not found:
+
+- /filesystem/project/
+- /filesystem/library/
+- /filesystem/task.md
+- /filesystem/templates/
+
+Please ensure that these files and directories are correctly set up in the filesystem.

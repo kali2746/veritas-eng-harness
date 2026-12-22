@@ -1,0 +1,1 @@
+Understood. Let's begin by inspecting the deliverable files using the `read_file` or `bash` commands. Please provide the paths of the required deliverable files so I can proceed with the verification process.

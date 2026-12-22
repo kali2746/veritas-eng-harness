@@ -1,0 +1,1 @@
+{"name": "run", "arguments": {"command": "ls /filesystem/project"}}
